@@ -20,6 +20,8 @@
 #include "raytracer.hpp"
 #include "scene.hpp"
 
+#define MASTER 0
+
 int main(int argc, char* argv[]) {
     MPI_Init(&argc, &argv);
 
@@ -28,7 +30,7 @@ int main(int argc, char* argv[]) {
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
     if (argc < 3) {
-        if (rank == 0) {
+        if (rank == MASTER) {
             std::cout << "Usage: " << argv[0] << " <image_size> <num_snowmen>\n";
         }
         MPI_Finalize();
@@ -55,6 +57,12 @@ int main(int argc, char* argv[]) {
     // Calculate duration in seconds
     std::chrono::duration<double> local_compute_duration = compute_end_time - compute_start_time;
     double local_compute_time = local_compute_duration.count();
+    raytracer.render(rank, size, local_pixels);
+
+    const int tile_width = 32;
+    const int tile_height = 32;
+    int tiles_x = (image_size + tile_width - 1)/tile_width;
+    int tiles_y = (image_size + tile_height - 1)/tile_height;
 
     // Convert local_pixels to local_buf for MPI communication
     std::vector<unsigned char> local_buf(local_pixels.size() * 3);
@@ -64,39 +72,97 @@ int main(int argc, char* argv[]) {
         local_buf[3*i + 2] = local_pixels[i].b;
     }
 
-    int rows_per_rank = image_size / size;
-    int local_rows = (rank == size - 1) ? (image_size - rows_per_rank * (size - 1)) : rows_per_rank;
-    int local_count = local_rows * image_size * 3; // 3 bytes per pixel
+    if(rank == MASTER) {
+        std::vector<Color> full_image(image_size * image_size);
 
-    std::vector<int> recvcounts(size);
-    std::vector<int> displs(size);
+        std::vector<MPI_Request> requests;
+        std::vector<std::vector<unsigned char>> recv_buffers;
 
-    for (int i = 0; i < size; ++i) {
-        int rows = (i == size -1) ? (image_size - rows_per_rank * (size - 1)) : rows_per_rank;
-        recvcounts[i] = rows * image_size * 3;
-        displs[i] = (i == 0) ? 0 : displs[i-1] + recvcounts[i-1];
-    }
+        int offset = 0;
+        for(int ty = 0; ty < tiles_y; ++ty) {
+            for(int tx = 0; tx < tiles_x; ++tx) {
+                int tileIndex = ty * tiles_x + tx;
+                int owner = tileIndex % size;
+                int w = std::min(tile_width, image_size - tx * tile_width);
+                int h = std::min(tile_height, image_size - ty * tile_height);
 
-    std::vector<unsigned char> full_buf;
-    if (rank == 0) {
-        full_buf.resize(image_size * image_size * 3);
-    }
-
-    // MPI_Gatherv communication
-    MPI_Gatherv(local_buf.data(), local_count, MPI_UNSIGNED_CHAR,
-                full_buf.data(), recvcounts.data(), displs.data(), MPI_UNSIGNED_CHAR,
-                0, MPI_COMM_WORLD);
-
-    // Image saving
-    if (rank == 0) {
-        // Convert full buffer to vector<Color>
-        std::vector<Color> full_pixels(image_size * image_size);
-        for (int i = 0; i < image_size * image_size; ++i) {
-            full_pixels[i] = Color(full_buf[3*i], full_buf[3*i + 1], full_buf[3*i + 2]);
+                if(owner == MASTER) {
+                    for(int y = 0; y < h; ++y) {
+                        for(int x = 0; x < w; ++x) {
+                            int i = (ty * tile_height + y) * image_size + (tx * tile_width + x);
+                            full_image[i] = local_pixels[offset++];
+                        }
+                    }
+                } else {
+                    // Post non-blocking receive
+                    recv_buffers.emplace_back(w * h * 3);
+                    MPI_Request req;
+                    MPI_Irecv(recv_buffers.back().data(), w * h * 3, MPI_UNSIGNED_CHAR,
+                              owner, 0, MPI_COMM_WORLD, &req);
+                    requests.push_back(req);
+                }
+            }
         }
 
-        raytracer.save_image("output.ppm", full_pixels);
-        std::cout << "Image saved to output.ppm\n";
+        // Wait for all non-blocking receives
+        MPI_Waitall(requests.size(), requests.data(), MPI_STATUSES_IGNORE);
+
+        // Copy received tiles into final image
+        int buf_idx = 0;
+        offset = 0;
+        for(int ty = 0; ty < tiles_y;++ty){
+            for(int tx = 0; tx < tiles_x;++tx){
+                int tileIndex = ty * tiles_x + tx;
+                int owner = tileIndex % size;
+                int w = std::min(tile_width, image_size - tx * tile_width);
+                int h = std::min(tile_height, image_size - ty * tile_height);
+
+                if (owner != MASTER) {
+                    int idx = 0;
+                    auto &buf = recv_buffers[buf_idx++];
+                    for (int y = 0; y < h;++y) {
+                        for(int x = 0; x < w;++x) {
+                            full_image[(ty * tile_height + y)*image_size + (tx * tile_width + x)] =
+                                Color(buf[idx * 3], buf[idx * 3 + 1], buf[idx * 3 + 2]), ++idx;
+                        }
+                    }
+                } else {
+                    offset += w * h;
+                }
+            }
+        }
+
+        std::string outputfile = "output.ppm";
+        raytracer.save_image(outputfile, full_image);
+        std::cout << "Image saved to " << outputfile << "\n";
+    } else {
+        int offset = 0;
+        std::vector<MPI_Request> send_requests;
+        for (int ty = 0; ty < tiles_y; ++ty) {
+            for (int tx = 0; tx < tiles_x; ++tx) {
+                int tileIndex = ty * tiles_x + tx;
+                if(tileIndex % size != rank) continue;
+
+                int w = std::min(tile_width, image_size - tx * tile_width);
+                int h = std::min(tile_height, image_size - ty * tile_height);
+
+                MPI_Request req;
+                MPI_Isend(
+                    local_buf.data() + offset * 3,
+                    w * h * 3,
+                    MPI_UNSIGNED_CHAR,
+                    MASTER,
+                    0,
+                    MPI_COMM_WORLD,
+                    &req
+                );
+                send_requests.push_back(req);
+                offset += w * h;
+            }
+        }
+
+        // Wait for all sends to complete
+        MPI_Waitall(send_requests.size(), send_requests.data(), MPI_STATUSES_IGNORE);
     }
 
     // Reporting Performance Metrics for Computation
