@@ -71,6 +71,7 @@ int main(int argc, char* argv[]) {
     std::vector<int> recvcounts(size);
     std::vector<int> displs(size);
 
+    // todo change stuff here
     for (int i = 0; i < size; ++i) {
         int rows = (i == size -1) ? (image_size - rows_per_rank * (size - 1)) : rows_per_rank;
         recvcounts[i] = rows * image_size * 3;
@@ -83,6 +84,7 @@ int main(int argc, char* argv[]) {
     }
 
     // MPI_Gatherv communication
+    // todo change comms here
     MPI_Gatherv(local_buf.data(), local_count, MPI_UNSIGNED_CHAR,
                 full_buf.data(), recvcounts.data(), displs.data(), MPI_UNSIGNED_CHAR,
                 0, MPI_COMM_WORLD);

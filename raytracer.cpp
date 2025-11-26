@@ -119,6 +119,7 @@ void RayTracer::render(int rank, int size, std::vector<Color>& out_pixels) {
     }
 
     for (int y = start_row; y < end_row; ++y) {
+        // add decomposition into tiles here
         for (int x = 0; x < width; ++x) {
             double ndc_x = (x + 0.5) / width;
             double ndc_y = (y + 0.5) / height;
